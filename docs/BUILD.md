@@ -922,7 +922,40 @@ output targets 3440×1440, RGBA8 UNORM (28), flags=1, samples=1. XR panel
 final engine build/gate также прошёл. Python 23/23.
 
 Это наблюдение текущего single-pass path и allocation будущих output images.
-Оба outputs ещё не рисовались и не передавались в OpenXR. Парные проходы,
+На момент этого single-pass измерения outputs ещё не рисовались и не передавались в OpenXR. Парные проходы,
 их command ordering, pixel correctness, simulation freeze и comfort пока не
 подтверждены. Actual resource states outputs для будущей GPU copy тоже должны
 быть установлены наблюдением, а не угаданы из wrapper flags.
+
+## Experimental paired render и диагностика GPU hang
+
+`--stereo-pair-test` (engine probe) выполняет максимум 30 пар / 1500 ms,
+с текущей XR begin receipt, двумя независимыми cameras/outputs/history banks.
+Нужны все три завершённых allocation phases и TAA upload observer.
+Первый runtime test дал CPU restore 2/2 и одну пару, но затем DEVICE_HUNG
+0x887a0006. Код по умолчанию запрещает этот request; только явно заданный
+в окружении development child `TDVR_EXPERIMENTAL_STEREO_PAIR=1` открывает его.
+Это диагностика незавершённого renderer, не режим для игры. XR всё ещё flat quad.
+`--stats-only` читает TdvrStereoPairStats ABI 1 / 328 bytes без re-arm.
+
+Новый `tdvr_gpu_diagnostic.dll` читает уже подключённый engine probe и подтверждённый
+device; не посылает GPU commands, не запускает XR и не восстанавливает устройство:
+
+```powershell
+python scripts/Probe-DevelopmentCamera.py --pid <PID> --gpu-diagnostic
+```
+
+По умолчанию DLL берётся из build/native/Release; `--dll` задаёт другой build.
+`--stats-only` требует уже загруженный diagnostic module. Report ABI 1 / 1840 bytes:
+HRESULT fields, page-fault GPU VA и максимум 16 breadcrumb nodes с bounded names.
+Отсутствие DRED outputs не означает отсутствие GPU ошибки. На первом hang:
+DRED interface S_OK, оба outputs 0x887a0004, breadcrumbs пусты.
+
+Для следующего instrumented launch установите `TDVR_ENABLE_DRED=1` только в
+окружении launcher. Он вызывает TdvrEnableGpuDiagnostics после configuration
+development profile, до capture startup и возобновления main thread. Включаются
+breadcrumbs, page faults и contexts в этом process. Без capture profile / с
+--profile-only запуск отвергается; при ошибке configuration child не запускается.
+Глобальные driver/runtime settings и качество не меняются. Fixture CTest
+dxgi_capture_dred_before_device проходит на собственном D3D12 host; DRED данных
+от instrumented Agility game device ещё нет. Не повторять hang без диагностики.

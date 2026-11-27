@@ -73,6 +73,13 @@ struct TdvrTaaUploadStats {
     uint32_t first_thread, thread_changes, signature_matched, hook_installed;
 };
 static_assert(sizeof(TdvrTaaUploadStats) == 96);
+struct TdvrStereoPairStats {
+    uint32_t size, abi, remaining, flags;
+    uint64_t pairs, rejected, last_xr_frame, outer_world_call;
+    int64_t predicted_display_time;
+    float cameras[2][34];
+};
+static_assert(sizeof(TdvrStereoPairStats) == 328);
 extern "C" {
 TDVR_ENGINE_API HRESULT WINAPI TdvrStartEngineProbe(void* unused);
 TDVR_ENGINE_API HRESULT WINAPI TdvrGetEngineStats(TdvrEngineStats* stats);
@@ -95,6 +102,9 @@ TDVR_ENGINE_API HRESULT WINAPI TdvrRequestHistoryScopeTest(void* unused);
 TDVR_ENGINE_API HRESULT WINAPI TdvrCancelHistoryScopeTest(void* unused);
 TDVR_ENGINE_API HRESULT WINAPI TdvrGetHistoryScopeStats(TdvrHistoryScopeStats* stats);
 TDVR_ENGINE_API HRESULT WINAPI TdvrGetTaaUploadStats(TdvrTaaUploadStats* stats);
+// <=30 paired world renders / 1500 ms into the owned output targets. No XR submit.
+TDVR_ENGINE_API HRESULT WINAPI TdvrRequestStereoPairTest(void* unused);
+TDVR_ENGINE_API HRESULT WINAPI TdvrGetStereoPairStats(TdvrStereoPairStats* stats);
 // Development-only, bounded synthetic camera input. Zero render_calls cancels.
 // Requires a valid audited main-camera observation first. No simulation replay.
 TDVR_ENGINE_API HRESULT WINAPI TdvrSubmitCameraOverride(const TdvrCameraOverrideRequest* request);

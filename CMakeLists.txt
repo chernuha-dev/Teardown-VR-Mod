@@ -97,6 +97,15 @@ if(WIN32 AND TDVR_BUILD_DIAGNOSTICS)
   add_executable(tdvr_engine_gate_tests native/tests/engine_gate_tests.cpp)
   target_link_libraries(tdvr_engine_gate_tests PRIVATE tdvr_engine_probe)
   add_test(NAME engine_identity_gate COMMAND tdvr_engine_gate_tests)
+  add_library(tdvr_gpu_diagnostic SHARED native/src/gpu_diagnostic.cpp)
+  target_include_directories(tdvr_gpu_diagnostic PUBLIC native/include)
+  target_compile_features(tdvr_gpu_diagnostic PUBLIC cxx_std_17)
+  target_compile_definitions(tdvr_gpu_diagnostic PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN TDVR_GPU_DIAGNOSTIC_BUILD)
+  target_compile_options(tdvr_gpu_diagnostic PRIVATE /W4 /WX /permissive-)
+  target_link_libraries(tdvr_gpu_diagnostic PRIVATE d3d12 dxguid)
+  add_executable(tdvr_gpu_diagnostic_gate_tests native/tests/gpu_diagnostic_gate_tests.cpp)
+  target_link_libraries(tdvr_gpu_diagnostic_gate_tests PRIVATE tdvr_gpu_diagnostic)
+  add_test(NAME gpu_diagnostic_gate COMMAND tdvr_gpu_diagnostic_gate_tests)
   add_library(tdvr_capture SHARED native/src/capture.cpp native/src/render_trace.cpp native/src/target_trace.cpp)
   target_include_directories(tdvr_capture PUBLIC native/include)
   target_compile_features(tdvr_capture PUBLIC cxx_std_17)
@@ -130,6 +139,12 @@ if(WIN32 AND TDVR_BUILD_DIAGNOSTICS)
     $<TARGET_FILE:tdvr_capture_injected_host> $<TARGET_FILE:tdvr_capture>
     ${CMAKE_BINARY_DIR}/test-profile)
   set_tests_properties(dxgi_capture_isolated_profile PROPERTIES TIMEOUT 30)
+  add_test(NAME dxgi_capture_dred_before_device COMMAND tdvr_capture_launcher
+    $<TARGET_FILE:tdvr_capture_injected_host> $<TARGET_FILE:tdvr_capture>
+    ${CMAKE_BINARY_DIR}/test-profile-dred)
+  set_tests_properties(dxgi_capture_dred_before_device PROPERTIES TIMEOUT 30
+    ENVIRONMENT "TDVR_ENABLE_DRED=1"
+    PASS_REGULAR_EXPRESSION "DRED breadcrumbs/page faults/contexts enabled before device creation")
   add_executable(tdvr_profile_host native/tests/profile_host.cpp)
   target_include_directories(tdvr_profile_host PRIVATE native/include)
   target_compile_features(tdvr_profile_host PRIVATE cxx_std_17)

@@ -25,6 +25,16 @@ class ModuleEntry(c.Structure):
                 ("name", w.WCHAR * 256), ("path", w.WCHAR * 260)]
 
 
+class GpuBreadcrumb(c.Structure):
+    _fields_ = [(name, c.c_uint32) for name in ("count", "completed", "previous_op", "next_op")] + [("name", c.c_char * 96)]
+
+
+class GpuDiagnostic(c.Structure):
+    _fields_ = [("size", c.c_uint32), ("abi", c.c_uint32)] + [
+        (name, c.c_int32) for name in ("engine_result", "target_result", "device_removed", "dred_result", "breadcrumb_result", "page_fault_result")
+    ] + [("nodes", c.c_uint32), ("truncated", c.c_uint32), ("page_fault_address", c.c_uint64), ("breadcrumbs", GpuBreadcrumb * 16)]
+
+
 class EngineStats(c.Structure):
     _fields_ = [("size", c.c_uint32), ("abi", c.c_uint32),
                 ("camera_calls", c.c_uint64), ("valid_samples", c.c_uint64), ("rejected_samples", c.c_uint64),
@@ -87,6 +97,12 @@ class TaaUploadStats(c.Structure):
         (name,c.c_uint64) for name in ("calls","valid","same_list","different_list","payload_preserved","rejected",
                                      "last_world_call","last_payload_hash","owned_scope_uploads")] + [
         (name,c.c_uint32) for name in ("first_thread","thread_changes","signature_matched","hook_installed")]
+
+
+class StereoPairStats(c.Structure):
+    _fields_ = [(name,c.c_uint32) for name in ("size","abi","remaining","flags")] + [
+        (name,c.c_uint64) for name in ("pairs","rejected","last_xr_frame","outer_world_call")] + [
+        ("predicted_display_time",c.c_int64),("cameras",(c.c_float * 34)*2)]
 
 
 class RenderTrace(c.Structure):
@@ -205,6 +221,7 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
 
     dll = Path(dll).resolve(strict=True)
     expected = "tdvr_control.dll" if control else ("tdvr_capture.dll" if render_trace else "tdvr_engine_probe.dll")
+    if engine_targets == 10: expected = "tdvr_gpu_diagnostic.dll"
     if dll.name != expected or not dll.is_relative_to((REPO / "build").resolve()):
         raise ValueError("Only this repository's built diagnostic module is supported")
     if render_trace and load:
@@ -237,7 +254,7 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
 
         local = check(k.LoadLibraryW(str(dll)), "load local probe exports")
         try:
-            start_address = check(k.GetProcAddress(local, b"TdvrStartControl" if control else (b"TdvrResetTargetTrace" if target_trace else (b"TdvrResetRenderTrace" if render_trace else b"TdvrStartEngineProbe"))), "start export")
+            start_address = check(k.GetProcAddress(local, b"TdvrReadGpuDiagnostic" if engine_targets == 10 else (b"TdvrStartControl" if control else (b"TdvrResetTargetTrace" if target_trace else (b"TdvrResetRenderTrace" if render_trace else b"TdvrStartEngineProbe")))), "start export")
             if engine_targets == 2:
                 start_address = check(k.GetProcAddress(local,b"TdvrRequestEyeTargetProbe"),"target probe request")
             if engine_targets == 3:
@@ -248,6 +265,8 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
                 start_address = check(k.GetProcAddress(local,b"TdvrRequestHistoryScopeTest" if engine_targets == 5 else b"TdvrCancelHistoryScopeTest"),"history scope request")
             if engine_targets == 8:
                 start_address = check(k.GetProcAddress(local,b"TdvrRequestEyeOutputProbe"),"eye output allocation request")
+            if engine_targets == 9:
+                start_address = check(k.GetProcAddress(local,b"TdvrRequestStereoPairTest"),"paired render request")
             stats_export = b"TdvrGetTargetTrace" if target_trace else (b"TdvrGetRenderTrace" if render_trace else (b"TdvrGetWorldRenderStats" if world_render else
                             (b"TdvrGetCameraOverrideStats" if override_stats else b"TdvrGetEngineStats")))
             if engine_targets: stats_export = b"TdvrGetEngineTargetStats"
@@ -257,6 +276,8 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
             if engine_targets in (5,6): stats_export = b"TdvrGetHistoryScopeStats"
             if engine_targets == 7: stats_export = b"TdvrGetTaaUploadStats"
             if engine_targets == 8: stats_export = b"TdvrGetEyeOutputProbeStats"
+            if engine_targets == 9: stats_export = b"TdvrGetStereoPairStats"
+            if engine_targets == 10: stats_export = b"TdvrReadGpuDiagnostic"
             stats_address = start_address if control else check(k.GetProcAddress(local, stats_export), "stats export")
             start_offset, stats_offset = start_address - local, stats_address - local
             if camera_test is not None:
@@ -277,7 +298,7 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
             check(k.WriteProcessMemory(process, remote, path, c.sizeof(path), None), "write module path")
             call(remote_loader, remote)  # On timeout remote allocation intentionally stays alive.
             check(k.VirtualFreeEx(process, remote, 0, 0x8000), "free module path")
-            status = call(module(dll.name) + start_offset)
+            status = 0 if engine_targets == 10 else call(module(dll.name) + start_offset)
             if status & 0x80000000:
                 raise RuntimeError(f"engine probe refused startup HRESULT=0x{status:08x}")
         if control:
@@ -309,6 +330,8 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
         if engine_targets == 4: kind = EyeTaaProbeStats
         if engine_targets in (5,6): kind = HistoryScopeStats
         if engine_targets == 7: kind = TaaUploadStats
+        if engine_targets == 9: kind = StereoPairStats
+        if engine_targets == 10: kind = GpuDiagnostic
         stats = read_stats(stats_offset, kind)
         if camera_test is not None:
             request = TrackedCameraRequest() if camera_test.get("tracked") else CameraRequest()
@@ -344,6 +367,18 @@ def probe(pid, dll, load=True, render_trace=False, reset_trace=False, world_rend
                     sample.fov = Fov(*fov)
             exchange(submit_offset, request, readback=False)
             stats = read_stats(override_offset, CameraOverrideStats)
+        if engine_targets == 10:
+            return {"schema_version":1,"runtime_started":False,"observational_only":True,
+                    **{name:f"0x{getattr(stats,name) & 0xffffffff:08x}" for name in
+                       ("engine_result","target_result","device_removed","dred_result","breadcrumb_result","page_fault_result")},
+                    "page_fault_address":f"0x{stats.page_fault_address:016x}", "truncated":stats.truncated,
+                    "breadcrumbs":[{"count":item.count,"completed":item.completed,"previous_op":item.previous_op,
+                                    "next_op":item.next_op,"name":item.name.decode("utf-8",errors="replace")}
+                                   for item in stats.breadcrumbs[:min(stats.nodes,16)]]}
+        if engine_targets == 9:
+            return {"schema_version":1,"runtime_started":False,"observational_only":not load,
+                    **{name:getattr(stats,name) for name,_ in stats._fields_ if name not in ("size","abi","cameras")},
+                    "cameras":[list(camera) for camera in stats.cameras]}
         if engine_targets == 7:
             return {"schema_version":1,"runtime_started":False,"observational_only":True,
                     **{name:getattr(stats,name) for name,_ in stats._fields_ if name not in ("size","abi","last_payload_hash")},
@@ -418,6 +453,7 @@ def main():
     parser.add_argument("--cancel-history-scope", action="store_true")
     parser.add_argument("--taa-upload-stats", action="store_true", help="Read only the attached probe's TAA upload/main command-list observations")
     parser.add_argument("--allocate-eye-outputs", action="store_true", help="Create separate full-size engine output targets for the two upcoming eye passes")
+    parser.add_argument("--stereo-pair-test", action="store_true", help="Bounded paired world render into owned targets; requires all eye banks and current XR views")
     parser.add_argument("--reset-trace", action="store_true", help="Rearm the capture trace window for the current scene")
     parser.add_argument("--camera-test", type=float, nargs=3, metavar=("X", "Y", "Z"), help="Apply a synthetic eye offset in metres for <=10 seconds, only in development")
     parser.add_argument("--test-yaw", type=float, default=0, help="Synthetic local yaw in degrees")
@@ -426,6 +462,7 @@ def main():
     parser.add_argument("--cancel-camera-test", action="store_true")
     parser.add_argument("--xr-camera-test", action="store_true", help="Bounded live-pose single-eye preview; requires --xr-world-timing game")
     parser.add_argument("--override-stats", action="store_true")
+    parser.add_argument("--gpu-diagnostic", action="store_true", help="Read device removal/DRED from the attached engine probe; submits no GPU commands")
     args = parser.parse_args()
     try:
         if args.create_eye_targets:
@@ -446,6 +483,12 @@ def main():
         if args.allocate_eye_outputs:
             if args.engine_targets: raise ValueError("Select one engine diagnostic")
             args.engine_targets = 8
+        if args.stereo_pair_test:
+            if args.engine_targets: raise ValueError("Select one engine diagnostic")
+            args.engine_targets = 9
+        if args.gpu_diagnostic:
+            if args.engine_targets: raise ValueError("Select one engine diagnostic")
+            args.engine_targets = 10
         if args.target_trace and args.render_trace:
             raise ValueError("Select target trace or recording trace")
         args.render_trace = args.render_trace or args.target_trace
@@ -466,6 +509,7 @@ def main():
         if args.override_stats and (args.world_render or args.render_trace):
             raise ValueError("Override stats are a separate diagnostic mode")
         dll = args.dll or REPO / "build/native/Release" / ("tdvr_capture.dll" if args.render_trace else "tdvr_engine_probe.dll")
+        if args.gpu_diagnostic and not args.dll: dll = REPO / "build/native/Release/tdvr_gpu_diagnostic.dll"
         print(json.dumps(probe(args.pid, dll, not (args.stats_only or args.render_trace or args.override_stats), args.render_trace,
                                args.reset_trace, args.world_render, camera_test, args.override_stats, args.target_trace, args.engine_targets), indent=2, allow_nan=False))
         return 0

@@ -87,9 +87,12 @@ int wmain(int argc, wchar_t** argv) {
         const bool profile_only = argc >= 4 && std::wstring(argv[argc-1]) == L"--profile-only";
         const bool xr_world = argc >= 4 && std::wstring(argv[argc-1]) == L"--xr-world-timing";
         const bool xr_panel = xr_world || (argc >= 4 && std::wstring(argv[argc-1]) == L"--xr-panel");
+        wchar_t dred_option[8]{};
+        const bool dred = GetEnvironmentVariableW(L"TDVR_ENABLE_DRED",dred_option,8) == 1 && dred_option[0] == L'1';
         const int positional = argc - ((trace || profile_only || xr_panel) ? 1 : 0);
         if (profile_only && positional != 4) throw std::runtime_error("--profile-only requires a development profile");
         if (xr_world && positional != 4) throw std::runtime_error("--xr-world-timing requires a development profile");
+        if (dred && (positional != 4 || profile_only)) throw std::runtime_error("DRED requires a development capture profile");
         if (positional != 3 && positional != 4) {
             std::cout << "Usage: tdvr_capture_launcher <development-exe> <tdvr_capture.dll> [development-profile] [--trace|--profile-only|--xr-panel|--xr-world-timing]\n"
                 << "XR panel is an opt-in FLAT game screen, not stereo VR. Profile-only leaves rendering to child modules.\n";
@@ -105,6 +108,7 @@ int wmain(int argc, wchar_t** argv) {
         HMODULE local = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         wincheck(local != nullptr, "load capture DLL for export resolution");
         const auto start = GetProcAddress(local, "TdvrStartCapture");
+        const auto enable_dred = GetProcAddress(local, "TdvrEnableGpuDiagnostics");
         const auto getstats = GetProcAddress(local, "TdvrGetCaptureStats");
         const auto configure = GetProcAddress(local, "TdvrConfigureDevelopmentProfile");
         const auto start_profile = GetProcAddress(local, "TdvrStartDevelopmentProfile");
@@ -112,7 +116,8 @@ int wmain(int argc, wchar_t** argv) {
         const auto get_panel = GetProcAddress(local, "TdvrGetPanelStats");
         const auto enable_trace = GetProcAddress(local, "TdvrEnableRenderTrace");
         const auto get_trace = GetProcAddress(local, "TdvrGetRenderTrace");
-        if (!start || !getstats || !configure || !start_profile || !enable_panel || !get_panel || !enable_trace || !get_trace) { FreeLibrary(local); throw std::runtime_error("capture exports missing"); }
+        if (!start || !enable_dred || !getstats || !configure || !start_profile || !enable_panel || !get_panel || !enable_trace || !get_trace) { FreeLibrary(local); throw std::runtime_error("capture exports missing"); }
+        const auto dred_rva = reinterpret_cast<uintptr_t>(enable_dred) - reinterpret_cast<uintptr_t>(local);
         const auto start_rva = reinterpret_cast<uintptr_t>(start) - reinterpret_cast<uintptr_t>(local);
         const auto stats_rva = reinterpret_cast<uintptr_t>(getstats) - reinterpret_cast<uintptr_t>(local);
         const auto configure_rva = reinterpret_cast<uintptr_t>(configure) - reinterpret_cast<uintptr_t>(local);
@@ -213,6 +218,11 @@ int wmain(int argc, wchar_t** argv) {
             const auto configured = remote_call(child.info.hProcess, remote_dll + configure_rva, remote_profile, "profile configuration");
             wincheck(VirtualFreeEx(child.info.hProcess, remote_profile, 0, MEM_RELEASE) != FALSE, "free profile path");
             if (FAILED(static_cast<HRESULT>(configured))) throw std::runtime_error("profile configuration failed");
+        }
+        if (dred) {
+            const auto enabled = remote_call(child.info.hProcess,remote_dll+dred_rva,nullptr,"DRED configuration");
+            if (FAILED(static_cast<HRESULT>(enabled))) throw std::runtime_error("DRED configuration failed HRESULT="+std::to_string(enabled));
+            std::cout << "DRED breadcrumbs/page faults/contexts enabled before device creation\n";
         }
         if (xr_panel && FAILED(static_cast<HRESULT>(remote_call(child.info.hProcess,
             remote_dll + enable_panel_rva, nullptr, "enable flat XR panel"))))

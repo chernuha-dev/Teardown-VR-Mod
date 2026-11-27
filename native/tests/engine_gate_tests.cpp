@@ -49,6 +49,11 @@ int main() {
         || TdvrGetHistoryScopeStats(nullptr) != E_INVALIDARG || TdvrGetHistoryScopeStats(&history_scope) != E_INVALIDARG) return 1;
     history_scope.size = sizeof(history_scope); history_scope.abi = 1;
     if (FAILED(TdvrGetHistoryScopeStats(&history_scope)) || history_scope.accepted || history_scope.applied || history_scope.flags) return 1;
+    TdvrStereoPairStats stereo{};
+    if (TdvrRequestStereoPairTest(nullptr) != HRESULT_FROM_WIN32(ERROR_INVALID_STATE)
+        || TdvrGetStereoPairStats(nullptr) != E_INVALIDARG || TdvrGetStereoPairStats(&stereo) != E_INVALIDARG) return 1;
+    stereo.size = sizeof(stereo); stereo.abi = 1;
+    if (FAILED(TdvrGetStereoPairStats(&stereo)) || stereo.pairs || stereo.flags) return 1;
     if (TdvrGetTemporalStats(nullptr) != E_INVALIDARG || TdvrGetTemporalStats(&temporal) != E_INVALIDARG) return 1;
     temporal.size = sizeof(temporal); temporal.abi = 2;
     if (TdvrGetTemporalStats(&temporal) != E_INVALIDARG) return 1;

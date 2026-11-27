@@ -61,6 +61,9 @@ struct State {
     std::atomic<bool> history_pending{false}, source_reset_pending{false};
     uint64_t history_expires = 0, history_scene = 0, history_taa = 0;
     bool history_initialized[2]{}, history_rendering = false, scope_occupied = false;
+    TdvrStereoPairStats pair_stats{sizeof(TdvrStereoPairStats),1};
+    TdvrPose body_from_tracking{};
+    bool pair_calibrated = false;
     TdvrCameraOverride override_camera;
     TdvrTrackedCameraPreview tracked_camera;
     std::atomic<bool> tracked_pending{false};
@@ -594,26 +597,29 @@ bool writable_span(void* object,size_t bytes) {
     }
     return true;
 }
-bool render_history_scope(void* scene,void* target,void* player,void* camera_object,uintptr_t game) {
+bool render_history_scope(void* scene,void* target,void* player,void* camera_object,uintptr_t game,const TdvrXrViewSnapshot& views) {
     auto& s = state();
+    bool paired = false;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!s.history_pending.load() || s.history_rendering) return false;
         s.history_rendering = true;
+        paired = s.history_scope_stats.eye == 2;
     }
     bool done = false;
     struct Guard {
-        State& s; bool& done;
+        State& s; bool& done; bool paired;
         ~Guard() {
             std::lock_guard<std::mutex> lock(s.mutex); s.history_rendering = false;
             if (!done) { s.history_pending.store(false); s.source_reset_pending.store(true);
-                s.history_scope_stats.remaining = 0; ++s.history_scope_stats.rejected; }
+                s.history_scope_stats.remaining = 0; ++s.history_scope_stats.rejected; if (paired) ++s.pair_stats.rejected; }
         }
-    } guard{s,done};
+    } guard{s,done,paired};
     auto reject = [&]() {
         std::lock_guard<std::mutex> lock(s.mutex);
         s.history_pending.store(false); s.history_scope_stats.remaining = 0;
-        if (s.history_initialized[0]) s.source_reset_pending.store(true);
+        if (s.history_initialized[0] || s.history_initialized[1]) s.source_reset_pending.store(true);
+        if (paired) ++s.pair_stats.rejected;
         ++s.history_scope_stats.rejected; done = true; return false;
     };
     uint32_t game_state = 0;
@@ -626,34 +632,76 @@ bool render_history_scope(void* scene,void* target,void* player,void* camera_obj
     const TdvrTemporalMemory memory{static_cast<uint8_t*>(scene),0x23f2,reinterpret_cast<uint8_t*>(taa),0x78};
     TdvrTemporalCpuState original;
     if (!tdvr_capture_temporal_cpu(memory,original)) return reject();
-    if (s.history_initialized[0] && (s.history_scene != reinterpret_cast<uintptr_t>(scene)
+    if ((s.history_initialized[0] || s.history_initialized[1]) && (s.history_scene != reinterpret_cast<uintptr_t>(scene)
         || s.history_taa != taa || original.reset)) return reject();
+    const unsigned eyes = paired ? 2u : 1u;
+    for (unsigned eye = 0; eye < eyes; ++eye) {
     for (unsigned slot = 0; slot < 10; ++slot) {
         std::array<uint8_t,0x38> source{},owned{};
         if (!read(reinterpret_cast<void*>(original.targets[slot]),source.data(),source.size())
-            || !read(s.retained_eye_histories[0][slot],owned.data(),owned.size()) || source != owned) return reject();
+            || !read(s.retained_eye_histories[eye][slot],owned.data(),owned.size()) || source != owned) return reject();
     }
     for (unsigned slot = 0; slot < 5; ++slot) {
         std::array<uint8_t,0x1c> source{},owned{};
         if (!read(reinterpret_cast<void*>(original.taa_textures[slot]),source.data(),source.size())
-            || !read(s.retained_eye_taa[0][slot],owned.data(),owned.size()) || source != owned) return reject();
+            || !read(s.retained_eye_taa[eye][slot],owned.data(),owned.size()) || source != owned) return reject();
     }
-    auto& bank = s.history_cpu[0];
-    if (!s.history_initialized[0]) {
-        bank = original;
-        for (unsigned slot = 0; slot < 10; ++slot) bank.targets[slot] = reinterpret_cast<uintptr_t>(s.retained_eye_histories[0][slot]);
-        for (unsigned slot = 0; slot < 5; ++slot) bank.taa_textures[slot] = reinterpret_cast<uintptr_t>(s.retained_eye_taa[0][slot]);
-        bank.reset = 1; bank.taa_counter = 0; bank.taa_jitter.fill(0);
     }
-    const auto serial = bank.serial;
-    const uint32_t history[2] = {bank.history[0],bank.history[1]};
-    TdvrTemporalScope scope(memory,bank,s.scope_occupied);
-    if (!scope.active()) return reject();
-    s.world_original(scene,target,player,camera_object); // exactly ONE original render
-    const bool finished = scope.finish();
-    TdvrTemporalCpuState restored;
-    const bool restored_ok = tdvr_capture_temporal_cpu(memory,restored) && tdvr_same_temporal_cpu(original,restored);
-    const bool advanced = finished && bank.serial == serial+1 && bank.history[0] == history[1] && bank.history[1] == history[0];
+    TdvrEngineCameraMatrices original_camera{};
+    TdvrEngineCameraPair cameras{};
+    if (paired) {
+        TdvrPose body{},origin{};
+        if (!views.available || views.frame_id <= s.pair_stats.last_xr_frame || !writable_camera(camera_object)
+            || !read(camera_object,&original_camera,sizeof(original_camera))
+            || tdvr_engine_camera_pose(original_camera,&body) != TDVR_OK) return reject();
+        if (!s.pair_calibrated) {
+            const TdvrPose identity{{0,0,0},{0,0,0,1}};
+            if (tdvr_calibrate_tracking_origin(views,identity,1,&s.body_from_tracking) != TDVR_OK) return reject();
+        }
+        if (tdvr_pose_to_world(&body,&s.body_from_tracking,1,&origin) != TDVR_OK) return reject();
+        const TdvrTrackingCameraContext context{views.frame_id,{0,views.predicted_display_time},origin,1,.05,500};
+        if (tdvr_prepare_tracked_cameras(views,context,&cameras) != TDVR_OK) return reject();
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            std::array<uint8_t,0x38> output{},source{};
+            if (!read(s.retained_eye_outputs[eye],output.data(),output.size())
+                || !read(target,source.data(),source.size()) || output != source) return reject();
+        }
+    }
+    TdvrTaaUploadStats uploads_before{};
+    { std::lock_guard<std::mutex> lock(s.mutex); uploads_before = s.upload_stats; }
+    unsigned rendered = 0, restored_count = 0;
+    bool advanced = true;
+    for (unsigned eye = 0; eye < eyes; ++eye) {
+        auto& bank = s.history_cpu[eye];
+        if (!s.history_initialized[eye]) {
+            bank = original;
+            for (unsigned slot = 0; slot < 10; ++slot) bank.targets[slot] = reinterpret_cast<uintptr_t>(s.retained_eye_histories[eye][slot]);
+            for (unsigned slot = 0; slot < 5; ++slot) bank.taa_textures[slot] = reinterpret_cast<uintptr_t>(s.retained_eye_taa[eye][slot]);
+            bank.reset = 1; bank.taa_counter = 0; bank.taa_jitter.fill(0);
+        }
+        const auto serial = bank.serial;
+        const uint32_t history[2] = {bank.history[0],bank.history[1]};
+        TdvrTemporalScope scope(memory,bank,s.scope_occupied);
+        if (!scope.active()) { advanced = false; break; }
+        if (paired) {
+            TdvrEngineCameraScope camera(*static_cast<TdvrEngineCameraMatrices*>(camera_object),cameras.eyes[eye]);
+            s.world_original(scene,s.retained_eye_outputs[eye],player,camera_object);
+        } else s.world_original(scene,target,player,camera_object);
+        ++rendered;
+        const bool finished = scope.finish();
+        TdvrTemporalCpuState restored;
+        TdvrEngineCameraMatrices restored_camera{};
+        const bool restored_ok = tdvr_capture_temporal_cpu(memory,restored) && tdvr_same_temporal_cpu(original,restored)
+            && (!paired || (read(camera_object,&restored_camera,sizeof(restored_camera))
+                && !std::memcmp(&original_camera,&restored_camera,sizeof(original_camera))));
+        if (restored_ok) ++restored_count;
+        if (!finished || !restored_ok || bank.serial != serial+1 || bank.history[0] != history[1] || bank.history[1] != history[0]) {
+            advanced = false; break;
+        }
+        s.history_initialized[eye] = true;
+    }
+    if (!rendered) return reject(); // no original call yet; caller can render normally
+    const bool restored_ok = restored_count == rendered;
     // Keep the outer render serial advancing once. Original GPU histories were
     // not rendered; schedule a real engine reset before returning to them.
     if (restored_ok) {
@@ -662,14 +710,29 @@ bool render_history_scope(void* scene,void* target,void* player,void* camera_obj
     }
     {
         std::lock_guard<std::mutex> lock(s.mutex);
-        ++s.history_scope_stats.applied;
-        if (restored_ok) ++s.history_scope_stats.restored;
+        s.history_scope_stats.applied += rendered;
+        s.history_scope_stats.restored += restored_count;
+        if (paired) {
+            advanced = advanced && rendered == 2 && s.history_cpu[0].serial == s.history_cpu[1].serial
+                && s.upload_stats.calls == uploads_before.calls+2 && s.upload_stats.same_list == uploads_before.same_list+2
+                && s.upload_stats.payload_preserved == uploads_before.payload_preserved+2
+                && s.upload_stats.rejected == uploads_before.rejected && s.upload_stats.thread_changes == uploads_before.thread_changes;
+        }
         if (advanced && restored_ok) {
-            s.history_initialized[0] = true; s.history_scene = reinterpret_cast<uintptr_t>(scene); s.history_taa = taa;
-            s.history_scope_stats.initialized_mask |= 1;
-            s.history_scope_stats.bank_serial[0] = bank.serial; s.history_scope_stats.taa_counter[0] = bank.taa_counter;
+            s.history_scene = reinterpret_cast<uintptr_t>(scene); s.history_taa = taa;
+            for (unsigned eye = 0; eye < eyes; ++eye) {
+                s.history_scope_stats.initialized_mask |= 1u << eye;
+                s.history_scope_stats.bank_serial[eye] = s.history_cpu[eye].serial;
+                s.history_scope_stats.taa_counter[eye] = s.history_cpu[eye].taa_counter;
+            }
+            if (paired) {
+                s.pair_calibrated = true; ++s.pair_stats.pairs;
+                s.pair_stats.last_xr_frame = views.frame_id; s.pair_stats.predicted_display_time = views.predicted_display_time;
+                s.pair_stats.outer_world_call = s.world_calls.load();
+                std::memcpy(s.pair_stats.cameras,cameras.eyes,sizeof(s.pair_stats.cameras));
+            }
             --s.history_scope_stats.remaining;
-        } else { ++s.history_scope_stats.rejected; s.history_scope_stats.remaining = 0; }
+        } else { ++s.history_scope_stats.rejected; if (paired) ++s.pair_stats.rejected; s.history_scope_stats.remaining = 0; }
         if (!s.history_scope_stats.remaining || GetTickCount64() >= s.history_expires) {
             s.history_scope_stats.remaining = 0; s.history_pending.store(false); s.source_reset_pending.store(true);
         }
@@ -703,6 +766,7 @@ void world_render(void* scene, void* target, void* player, void* camera_object) 
     const bool temporal_before_valid = temporal_sample
         && tdvr_observe_temporal(reinterpret_cast<uintptr_t>(scene),temporal_read,nullptr,temporal_before);
     bool apply = false;
+    TdvrXrViewSnapshot current_views{sizeof(TdvrXrViewSnapshot),1};
     if (pending) {
         std::lock_guard<std::mutex> lock(s.mutex);
         if (valid && main_camera && GetCurrentThreadId() == s.world_stats.first_thread && writable_camera(camera_object)) {
@@ -721,14 +785,13 @@ void world_render(void* scene, void* target, void* player, void* camera_object) 
             same_thread = !s.world_stats.first_thread || GetCurrentThreadId() == s.world_stats.first_thread;
         }
         // Called before the original world render, without the engine stats lock.
-        TdvrXrViewSnapshot current{sizeof(TdvrXrViewSnapshot),1};
-        const bool began = same_thread && s.begin_xr_world(&current) == S_OK;
+        const bool began = same_thread && s.begin_xr_world(&current_views) == S_OK;
         if (tracked_pending) {
             uint32_t game_state = 0;
             const bool gameplay = read(reinterpret_cast<void*>(game+8),&game_state,sizeof(game_state)) && game_state == 6;
             std::lock_guard<std::mutex> lock(s.mutex);
-            if (!began || !gameplay || !writable_camera(camera_object)) current = {sizeof(TdvrXrViewSnapshot),1};
-            apply = s.tracked_camera.take(current,GetTickCount64(),selected);
+            if (!began || !gameplay || !writable_camera(camera_object)) current_views = {sizeof(TdvrXrViewSnapshot),1};
+            apply = s.tracked_camera.take(current_views,GetTickCount64(),selected);
             if (apply) {
                 ++s.override_stats.applied_calls;
                 std::memcpy(s.override_stats.last_camera,&selected,sizeof(selected));
@@ -744,7 +807,7 @@ void world_render(void* scene, void* target, void* player, void* camera_object) 
     }
     // No replay or skipped simulation. Never hold the stats mutex across engine
     // code. On opt-in, the original sees one selected eye; RAII restores the camera.
-    const bool history_rendered = history_pending && valid && main_camera && render_history_scope(scene,target,player,camera_object,game);
+    const bool history_rendered = history_pending && valid && main_camera && render_history_scope(scene,target,player,camera_object,game,current_views);
     if (!history_rendered && valid && main_camera && s.source_reset_pending.load()
         && writable_span(static_cast<char*>(scene)+0x23f1,1)) {
         *(static_cast<uint8_t*>(scene)+0x23f1) = 1;
@@ -954,6 +1017,33 @@ HRESULT WINAPI TdvrRequestHistoryScopeTest(void*) {
     s.history_scope_stats.remaining = 120; s.history_scope_stats.eye = 0;
     s.history_scope_stats.initialized_mask = 0;
     ++s.history_scope_stats.accepted; s.history_pending.store(true); return S_OK;
+}
+HRESULT WINAPI TdvrRequestStereoPairTest(void*) {
+    auto& s = state(); std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.begin_xr_world || !s.world_stats.main_camera_matches || s.eye_history_stats.phase != 2 || s.eye_taa_stats.phase != 2
+        || s.eye_output_stats.phase != 2 || !s.upload_stats.hook_installed || !s.upload_stats.same_list || !development_process())
+        return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+    // The first paired GPU execution hung the device. Never re-arm through an
+    // ordinary diagnostic request until an instrumented development launch opts in.
+    wchar_t experimental[8]{};
+    if (GetEnvironmentVariableW(L"TDVR_EXPERIMENTAL_STEREO_PAIR",experimental,8) != 1 || experimental[0] != L'1')
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (s.history_rendering || s.history_pending.load() || s.source_reset_pending.load()
+        || s.override_pending.load() || s.tracked_pending.load()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    s.history_expires = GetTickCount64()+1500;
+    s.history_initialized[0] = s.history_initialized[1] = false;
+    s.history_scene = s.history_taa = 0; s.pair_calibrated = false;
+    s.history_scope_stats.remaining = 30; s.history_scope_stats.eye = 2; s.history_scope_stats.initialized_mask = 0;
+    ++s.history_scope_stats.accepted; s.history_pending.store(true); return S_OK;
+}
+HRESULT WINAPI TdvrGetStereoPairStats(TdvrStereoPairStats* stats) {
+    if (!stats || stats->size != sizeof(*stats) || stats->abi != 1) return E_INVALIDARG;
+    auto& s = state(); std::lock_guard<std::mutex> lock(s.mutex); *stats = s.pair_stats;
+    const bool paired = s.history_scope_stats.eye == 2;
+    stats->remaining = paired && s.history_pending.load() && GetTickCount64() < s.history_expires ? s.history_scope_stats.remaining : 0;
+    stats->flags = (s.source_reset_pending.load() ? 1u : 0u) | (s.history_rendering && paired ? 2u : 0u)
+        | (s.history_pending.load() && paired ? 4u : 0u);
+    return S_OK;
 }
 HRESULT WINAPI TdvrCancelHistoryScopeTest(void*) {
     auto& s = state(); std::lock_guard<std::mutex> lock(s.mutex);

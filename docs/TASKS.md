@@ -352,6 +352,26 @@ Build-Native.ps1 build/native и CTest 21/21, Python 23/23; final engine gate
 прошёл. Следующие части: paired world passes, resource-state handoff и XR
 projection submit; single-pass observations их ещё не доказывают.
 
+DEV-004/VR-102: первый experimental paired world test выполнил одну пару
+original world calls с отдельными camera matrices, output targets и CPU/GPU
+history banks. CPU restore 2/2; serial обоих banks совпал, TAA counter 1.
+После этой пары GPU не завершил кадр: XR copy wait timeout, quarantine=1;
+read-only GetDeviceRemovedReason подтвердил 0x887a0006 (DEVICE_HUNG).
+Это НЕ успешное стерео: GPU completion, pixels, simulation freeze и XR
+projection submit не подтверждены. Request теперь требует явный process env
+TDVR_EXPERIMENTAL_STEREO_PAIR=1; по умолчанию отвергается.
+
+Добавлен read-only tdvr_gpu_diagnostic.dll: reuse pinned engine identity/target
+gates, device removal reason и bounded DRED report через CLI без GUI/input.
+На уже зависшем устройстве DRED QI успешен, но breadcrumbs/page-fault outputs
+вернули 0x887a0004 (не были включены заранее), причина GPU hang ещё неизвестна.
+Launcher теперь опционально включает process-local DRED до device creation
+(TDVR_ENABLE_DRED=1, только с development capture profile). Fixture проверяет
+этот порядок без игры/OpenXR; применение к Agility device игры ещё не проверено.
+Build-Native.ps1, CTest 23/23, Python 23/23 прошли. Следующий шаг — получить
+DRED evidence в instrumented development run, исправить GPU pair и только
+затем подключать eye outputs к XR projection submit. Живая игра не менялась.
+
 ## P1 — правильная картинка и трекинг
 
 Зависит от доступа к нативному рендеру (DEV-003/004).

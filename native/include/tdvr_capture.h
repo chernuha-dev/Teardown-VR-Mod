@@ -33,6 +33,9 @@ extern "C" {
 // Startup on a normal application thread BEFORE creating DXGI factories. No DllMain work.
 // Process lifetime only: the module pins itself; unloading hooked code is forbidden.
 TDVR_CAPTURE_API HRESULT WINAPI TdvrStartCapture();
+// Explicit development-only DRED configuration before capture/device startup.
+// Process-local breadcrumbs/page-fault/context tracking; does not create a device.
+TDVR_CAPTURE_API HRESULT WINAPI TdvrEnableGpuDiagnostics();
 // Opt-in before startup. This enables a FLAT quad, not stereo game rendering.
 TDVR_CAPTURE_API HRESULT WINAPI TdvrEnableXrPanel();
 // Explicit development mode. Requires configured profile; begins each XR frame

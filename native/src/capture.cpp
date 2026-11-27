@@ -50,6 +50,7 @@ struct State {
     std::recursive_mutex mutex;
     TdvrCaptureStats stats{sizeof(TdvrCaptureStats), 1};
     bool started = false;
+    bool dred_enabled = false;
     bool profile_only = false;
     bool panel_enabled = false, panel_busy = false;
     bool world_timing = false;
@@ -340,6 +341,21 @@ HRESULT WINAPI factory2(UINT flags, REFIID iid, void** out) {
     if (SUCCEEDED(hr)) observe_factory(out);
     return hr;
 }
+}
+
+HRESULT WINAPI TdvrEnableGpuDiagnostics() {
+    auto& s = state();
+    std::lock_guard<std::recursive_mutex> lock(s.mutex);
+    if (s.started || s.profile_only || s.profile.empty()) return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+    if (s.dred_enabled) return S_FALSE;
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> settings;
+    const auto hr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
+    if (FAILED(hr)) return hr;
+    settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    settings->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+    s.dred_enabled = true;
+    return S_OK;
 }
 
 HRESULT WINAPI TdvrStartCapture() {
