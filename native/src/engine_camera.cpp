@@ -15,6 +15,44 @@ bool convert(const TdvrMatrix& input, float (&output)[16]) {
 }
 }
 
+TdvrResult tdvr_engine_camera_pose(const TdvrEngineCameraMatrices& camera,TdvrPose* output) {
+    if (!output) return TDVR_INVALID_ARGUMENT;
+    const auto& v = camera.view;
+    for (float value : v) if (!std::isfinite(value)) return TDVR_INVALID_ARGUMENT;
+    if (std::abs(v[3]) > 1e-6 || std::abs(v[7]) > 1e-6 || std::abs(v[11]) > 1e-6 || std::abs(v[15]-1) > 1e-6)
+        return TDVR_INVALID_ARGUMENT;
+    double r[3][3]{};
+    for (unsigned row = 0; row < 3; ++row) for (unsigned column = 0; column < 3; ++column) r[row][column] = v[row*4+column];
+    for (unsigned a = 0; a < 3; ++a) for (unsigned b = 0; b < 3; ++b) {
+        double dot = 0;
+        for (unsigned k = 0; k < 3; ++k) dot += r[k][a]*r[k][b];
+        if (std::abs(dot-(a == b ? 1 : 0)) > 1e-4) return TDVR_INVALID_ARGUMENT;
+    }
+    const double determinant = r[0][0]*(r[1][1]*r[2][2]-r[1][2]*r[2][1])
+        - r[0][1]*(r[1][0]*r[2][2]-r[1][2]*r[2][0])+r[0][2]*(r[1][0]*r[2][1]-r[1][1]*r[2][0]);
+    if (std::abs(determinant-1) > 1e-4) return TDVR_INVALID_ARGUMENT;
+    TdvrPose pose{};
+    for (unsigned row = 0; row < 3; ++row)
+        for (unsigned k = 0; k < 3; ++k) pose.position[row] -= r[row][k]*v[12+k];
+    auto& q = pose.orientation;
+    const double trace = r[0][0]+r[1][1]+r[2][2];
+    if (trace > 0) {
+        const double s = 2*std::sqrt(trace+1);
+        q[3] = .25*s; q[0] = (r[2][1]-r[1][2])/s; q[1] = (r[0][2]-r[2][0])/s; q[2] = (r[1][0]-r[0][1])/s;
+    } else {
+        unsigned i = r[1][1] > r[0][0] ? 1u : 0u;
+        if (r[2][2] > r[i][i]) i = 2;
+        const unsigned j = (i+1)%3, k = (i+2)%3;
+        const double s = 2*std::sqrt(1+r[i][i]-r[j][j]-r[k][k]);
+        q[i] = .25*s; q[j] = (r[i][j]+r[j][i])/s; q[k] = (r[i][k]+r[k][i])/s; q[3] = (r[k][j]-r[j][k])/s;
+    }
+    double norm = 0;
+    for (double value : q) norm += value*value;
+    if (!std::isfinite(norm) || norm <= 0) return TDVR_INVALID_ARGUMENT;
+    for (double& value : q) value /= std::sqrt(norm);
+    *output = pose; return TDVR_OK;
+}
+
 TdvrResult tdvr_prepare_engine_cameras(const TdvrStereoFrame& frame, TdvrEngineCameraPair* output) {
     if (!output || !frame.valid()) return TDVR_INVALID_ARGUMENT;
     TdvrEngineCameraPair result{};

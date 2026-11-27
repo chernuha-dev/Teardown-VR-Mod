@@ -27,6 +27,9 @@ struct TdvrEngineCameraPair {
 // unchanged on failure. This does not select a game camera or refresh its caches.
 TdvrResult tdvr_prepare_engine_cameras(const TdvrStereoFrame& frame,
                                       TdvrEngineCameraPair* output);
+// Recover the current game anchor from its rigid world-to-camera view. Rejects
+// scale/shear/reflection/non-affine input; output is untouched on failure.
+TdvrResult tdvr_engine_camera_pose(const TdvrEngineCameraMatrices& camera, TdvrPose* output);
 
 // A render-boundary building block, not a hook. The caller must supply an audited,
 // exclusively owned camera record and keep all simulation/camera-cache updates

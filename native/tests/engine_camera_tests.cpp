@@ -71,6 +71,33 @@ int main() {
             }
         }
     }
+    for (unsigned rotation = 0; rotation < 5; ++rotation) {
+        auto sample = input();
+        const TdvrPose poses[] = {{{3,4,5},{0,0,0,1}},{{3,4,5},{1,0,0,0}},{{3,4,5},{0,1,0,0}},
+            {{3,4,5},{0,0,1,0}},{{3,4,5},{.2,.3,.1,std::sqrt(.86)}}};
+        sample.world_from_tracking = poses[rotation]; sample.world_scale = 1;
+        for (auto& eye : sample.eyes) eye.tracking_pose = {{0,0,0},{0,0,0,1}};
+        TdvrEngineCameraPair cameras;
+        require(tdvr_prepare_engine_cameras(build(sample),&cameras) == TDVR_OK,"pose fixture failed");
+        TdvrPose recovered;
+        require(tdvr_engine_camera_pose(cameras.eyes[0],&recovered) == TDVR_OK,"rigid camera pose refused");
+        for (unsigned axis = 0; axis < 3; ++axis) require(std::abs(recovered.position[axis]-poses[rotation].position[axis]) < 2e-5,"view inverse translation wrong");
+        double dot = 0;
+        for (unsigned axis = 0; axis < 4; ++axis) dot += recovered.orientation[axis]*poses[rotation].orientation[axis];
+        require(std::abs(std::abs(dot)-1) < 1e-5,"view quaternion extraction wrong");
+        const auto unchanged = recovered;
+        for (unsigned failure = 0; failure < 5; ++failure) {
+            auto bad = cameras.eyes[0];
+            if (failure == 0) bad.view[0] *= 2;
+            if (failure == 1) bad.view[3] = .1f;
+            if (failure == 2) bad.view[12] = std::numeric_limits<float>::infinity();
+            if (failure == 3) for (unsigned axis = 0; axis < 3; ++axis) bad.view[axis] = -bad.view[axis];
+            if (failure == 4) bad.view[15] = 0;
+            require(tdvr_engine_camera_pose(bad,&recovered) == TDVR_INVALID_ARGUMENT
+                && !std::memcmp(&unchanged,&recovered,sizeof(recovered)),"unsafe view changed recovered pose");
+        }
+    }
+    require(tdvr_engine_camera_pose(pair.eyes[0],nullptr) == TDVR_INVALID_ARGUMENT,"null pose output accepted");
     const auto saved_pair = pair;
     auto reject = [&](const TdvrStereoFrame& frame) {
         require(tdvr_prepare_engine_cameras(frame, &pair) == TDVR_INVALID_ARGUMENT, "unsafe camera accepted");
